@@ -21,6 +21,18 @@ if (!fs.existsSync(sharedFolder)) {
     console.log(`📁 'paylas' klasörü oluşturuldu.`);
 }
 
+// Önceki çalışmadan kalan yarım (.part) yüklemeleri temizle
+try {
+    for (const name of fs.readdirSync(sharedFolder)) {
+        if (name.endsWith('.part')) {
+            fs.unlinkSync(path.join(sharedFolder, name));
+            console.log(`🧹 Yarım kalan geçici dosya silindi: ${name}`);
+        }
+    }
+} catch (e) {
+    console.warn('Geçici dosya temizliği yapılamadı:', e.message);
+}
+
 // JSON body desteği (text share için)
 app.use(express.json({ limit: '10mb' }));
 
@@ -29,6 +41,9 @@ app.use('/css', express.static(path.join(__dirname, 'public', 'css')));
 app.use('/js', express.static(path.join(__dirname, 'public', 'js')));
 
 // Multer Disk Storage Ayarları
+// Not: Yükleme sırasında dosya "...part" uzantısıyla geçici olarak yazılır,
+// yükleme tamamen bitince asıl ismine taşınır. Böylece yarım kalan dosyalar
+// listelenmez ve bağlantı koparsa geçici dosya silinebilir.
 const storage = multer.diskStorage({
     destination: function (req, file, cb) {
         cb(null, sharedFolder);
@@ -36,7 +51,15 @@ const storage = multer.diskStorage({
     filename: function (req, file, cb) {
         // Dosya ismindeki Türkçe karakterleri düzeltmeye çalış
         file.originalname = Buffer.from(file.originalname, 'latin1').toString('utf8');
-        cb(null, Date.now() + '-' + file.originalname);
+        // Aynı milisaniyede gelen dosyaların birbirini ezmemesi için rastgele ek
+        const finalName = Date.now() + '-' + Math.random().toString(36).slice(2, 7) + '-' + file.originalname;
+        const tempName = finalName + '.part';
+
+        file._finalName = finalName;
+        if (!Array.isArray(req._tempFiles)) req._tempFiles = [];
+        req._tempFiles.push(path.join(sharedFolder, tempName));
+
+        cb(null, tempName);
     }
 });
 
@@ -103,17 +126,35 @@ app.get('/', (req, res) => {
     });
 });
 
+// Yarım kalan geçici yükleme dosyalarını sil
+async function cleanupTempFiles(req) {
+    const temps = Array.isArray(req._tempFiles) ? req._tempFiles : [];
+    req._tempFiles = [];
+    await Promise.all(temps.map(p => fs.promises.unlink(p).catch(() => { })));
+}
+
 // Upload Endpoint (Çoklu Dosya + Hata Yakalamalı)
 app.post('/upload', (req, res) => {
     // 'files' alanı ile en fazla 50 dosya kabul et
     const uploadMany = upload.array('files', 50);
 
-    uploadMany(req, res, function (err) {
-        if (err instanceof multer.MulterError) {
-            // Multer kaynaklı hata (örn: dosya çok büyük)
-            console.error('Multer Hatası:', err);
-            return res.status(500).send("Yükleme Hatası: " + err.message);
-        } else if (err) {
+    uploadMany(req, res, async function (err) {
+        if (err) {
+            // Yarım kalan .part dosyasını temizle
+            await cleanupTempFiles(req);
+
+            // İstemci bağlantıyı kopardıysa yanıt göndermeye çalışma
+            if (req.destroyed || res.destroyed) {
+                console.warn('⚠️ Yükleme yarıda kesildi (istemci bağlantısı kapandı):', err.message);
+                return;
+            }
+
+            if (err instanceof multer.MulterError) {
+                // Multer kaynaklı hata (örn: dosya çok büyük)
+                console.error('Multer Hatası:', err);
+                return res.status(500).send("Yükleme Hatası: " + err.message);
+            }
+
             // Diğer hatalar
             console.error('Bilinmeyen Hata:', err);
             return res.status(500).send("Sunucu Hatası: " + err.message);
@@ -125,7 +166,26 @@ app.post('/upload', (req, res) => {
             : (req.file ? [req.file] : []);
 
         if (!files.length) {
+            await cleanupTempFiles(req);
             return res.status(400).send("Hiç dosya yüklenmedi.");
+        }
+
+        // Geçici .part dosyalarını asıl isimlerine taşı
+        try {
+            for (const f of files) {
+                const finalPath = path.join(sharedFolder, f._finalName);
+                await fs.promises.rename(f.path, finalPath);
+                f.filename = f._finalName;
+                f.path = finalPath;
+            }
+            req._tempFiles = [];
+        } catch (renameErr) {
+            await cleanupTempFiles(req);
+            console.error('Dosya taşıma hatası:', renameErr);
+            if (!res.headersSent && !res.destroyed) {
+                return res.status(500).send("Dosya kaydedilemedi: " + renameErr.message);
+            }
+            return;
         }
 
         console.log(`✅ ${files.length} dosya başarıyla kaydedildi:`);
@@ -145,7 +205,7 @@ app.get('/api/files', (req, res) => {
         }
 
         const files = items
-            .filter(name => !name.startsWith('.'))
+            .filter(name => !name.startsWith('.') && !name.endsWith('.part'))
             .map(name => {
                 const fullPath = path.join(sharedFolder, name);
                 let stat;
@@ -539,8 +599,12 @@ const server = app.listen(PORT, '0.0.0.0', () => {
 // ----------------------------------------------------
 // KRİTİK AYAR: Timeout Sürelerini Uzat/Kapat
 // ----------------------------------------------------
-server.timeout = 0;           // Sonsuz zaman aşımı (Server tarafı)
-server.keepAliveTimeout = 0;  // Bağlantıyı canlı tutma süresi (Sonsuz)
+server.timeout = 0;             // Soket boşta kalma zaman aşımı (Sonsuz)
+server.requestTimeout = 0;      // İsteğin TAMAMLANMASI için süre sınırı.
+                                // Node 18+ varsayılanı 300000 ms (5 dk) idi ve büyük
+                                // yüklemeleri (ör. 37 GB) yarıda kesiyordu.
+server.headersTimeout = 0;      // Başlıkların gelmesi için süre sınırı (Sonsuz)
+server.keepAliveTimeout = 0;    // Bağlantıyı canlı tutma süresi (Sonsuz)
 
 // ----------------------------------------------------
 // WebSocket Sunucusu — dosya değişikliklerini canlı bildir
